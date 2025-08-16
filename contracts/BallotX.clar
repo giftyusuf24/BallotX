@@ -11,12 +11,21 @@
 (define-constant err-delegation-cycle (err u109))
 (define-constant err-delegate-not-found (err u110))
 (define-constant err-delegation-locked (err u111))
+(define-constant err-insufficient-reward-pool (err u112))
+(define-constant err-reward-already-claimed (err u113))
+(define-constant err-no-rewards-available (err u114))
+(define-constant err-invalid-reward-amount (err u115))
+(define-constant err-reward-period-not-ended (err u116))
 
 (define-data-var voting-start-height uint u0)
 (define-data-var voting-end-height uint u0)
 (define-data-var total-registered uint u0)
 (define-data-var total-votes uint u0)
 (define-data-var delegation-locked bool false)
+(define-data-var reward-pool-balance uint u0)
+(define-data-var base-vote-reward uint u100)
+(define-data-var participation-bonus-rate uint u10)
+(define-data-var reward-period-active bool false)
 
 (define-map Voters 
     principal 
@@ -61,6 +70,48 @@
         total-delegators: uint,
         total-voting-power: uint,
         active-delegations: uint
+    }
+)
+
+(define-map VoterRewards
+    principal
+    {
+        total-earned: uint,
+        claimed-amount: uint,
+        unclaimed-amount: uint,
+        participation-count: uint,
+        last-reward-height: uint
+    }
+)
+
+(define-map RewardHistory
+    {voter: principal, period: uint}
+    {
+        reward-amount: uint,
+        vote-count: uint,
+        bonus-applied: uint,
+        claimed: bool
+    }
+)
+
+(define-map ParticipationStats
+    principal
+    {
+        total-votes-cast: uint,
+        consecutive-periods: uint,
+        highest-streak: uint,
+        early-voter-bonus: uint
+    }
+)
+
+(define-map RewardPeriods
+    uint
+    {
+        start-height: uint,
+        end-height: uint,
+        total-pool: uint,
+        distributed-amount: uint,
+        participant-count: uint
     }
 )
 
@@ -203,7 +254,118 @@
         })
         (map-set VoteResults {voter: tx-sender, proposal: proposal-id} {timestamp: stacks-block-height})
         (var-set total-votes (+ (var-get total-votes) u1))
+        (try! (award-participation-reward tx-sender))
         (ok true)))
+
+(define-private (calculate-participation-bonus (voter principal))
+    (let ((participation-stats (default-to {total-votes-cast: u0, consecutive-periods: u0, highest-streak: u0, early-voter-bonus: u0} 
+                                          (map-get? ParticipationStats voter))))
+        (let ((streak-bonus (if (> (get consecutive-periods participation-stats) u3)
+                              (* (var-get participation-bonus-rate) (get consecutive-periods participation-stats))
+                              u0))
+              (early-bonus (get early-voter-bonus participation-stats)))
+            (+ streak-bonus early-bonus))))
+
+(define-private (update-participation-stats (voter principal))
+    (let ((current-stats (default-to {total-votes-cast: u0, consecutive-periods: u0, highest-streak: u0, early-voter-bonus: u0}
+                                   (map-get? ParticipationStats voter)))
+          (current-votes (+ (get total-votes-cast current-stats) u1))
+          (current-streak (+ (get consecutive-periods current-stats) u1)))
+        (map-set ParticipationStats voter {
+            total-votes-cast: current-votes,
+            consecutive-periods: current-streak,
+            highest-streak: (if (> current-streak (get highest-streak current-stats))
+                              current-streak
+                              (get highest-streak current-stats)),
+            early-voter-bonus: (if (< stacks-block-height (+ (var-get voting-start-height) u50))
+                                 u20
+                                 u0)
+        })))
+
+(define-private (award-participation-reward (voter principal))
+    (if (var-get reward-period-active)
+        (let ((base-reward (var-get base-vote-reward))
+              (bonus-amount (calculate-participation-bonus voter))
+              (total-reward (+ base-reward bonus-amount))
+              (current-rewards (default-to {total-earned: u0, claimed-amount: u0, unclaimed-amount: u0, participation-count: u0, last-reward-height: u0}
+                                         (map-get? VoterRewards voter))))
+            (if (>= (var-get reward-pool-balance) total-reward)
+                (begin
+                    (map-set VoterRewards voter {
+                        total-earned: (+ (get total-earned current-rewards) total-reward),
+                        claimed-amount: (get claimed-amount current-rewards),
+                        unclaimed-amount: (+ (get unclaimed-amount current-rewards) total-reward),
+                        participation-count: (+ (get participation-count current-rewards) u1),
+                        last-reward-height: stacks-block-height
+                    })
+                    (var-set reward-pool-balance (- (var-get reward-pool-balance) total-reward))
+                    (update-participation-stats voter)
+                    (ok u0))
+                err-insufficient-reward-pool))
+        (ok u0)))
+
+(define-public (initialize-reward-pool (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> amount u0) err-invalid-reward-amount)
+        (var-set reward-pool-balance (+ (var-get reward-pool-balance) amount))
+        (var-set reward-period-active true)
+        (ok true)))
+
+(define-public (set-reward-parameters (base-reward uint) (bonus-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> base-reward u0) err-invalid-reward-amount)
+        (var-set base-vote-reward base-reward)
+        (var-set participation-bonus-rate bonus-rate)
+        (ok true)))
+
+(define-public (claim-rewards)
+    (let ((reward-data (unwrap! (map-get? VoterRewards tx-sender) err-no-rewards-available)))
+        (asserts! (> (get unclaimed-amount reward-data) u0) err-no-rewards-available)
+        (asserts! (not (var-get reward-period-active)) err-reward-period-not-ended)
+        
+        (map-set VoterRewards tx-sender {
+            total-earned: (get total-earned reward-data),
+            claimed-amount: (+ (get claimed-amount reward-data) (get unclaimed-amount reward-data)),
+            unclaimed-amount: u0,
+            participation-count: (get participation-count reward-data),
+            last-reward-height: (get last-reward-height reward-data)
+        })
+        (ok (get unclaimed-amount reward-data))))
+
+(define-public (end-reward-period (period-id uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (var-get reward-period-active) err-reward-period-not-ended)
+        
+        (map-set RewardPeriods period-id {
+            start-height: (var-get voting-start-height),
+            end-height: (var-get voting-end-height),
+            total-pool: (var-get reward-pool-balance),
+            distributed-amount: (- (var-get reward-pool-balance) (var-get reward-pool-balance)),
+            participant-count: (var-get total-votes)
+        })
+        (var-set reward-period-active false)
+        (ok true)))
+
+(define-public (distribute-single-bonus-reward (recipient principal) (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> amount u0) err-invalid-reward-amount)
+        (asserts! (>= (var-get reward-pool-balance) amount) err-insufficient-reward-pool)
+        
+        (let ((current-rewards (default-to {total-earned: u0, claimed-amount: u0, unclaimed-amount: u0, participation-count: u0, last-reward-height: u0}
+                                         (map-get? VoterRewards recipient))))
+            (map-set VoterRewards recipient {
+                total-earned: (+ (get total-earned current-rewards) amount),
+                claimed-amount: (get claimed-amount current-rewards),
+                unclaimed-amount: (+ (get unclaimed-amount current-rewards) amount),
+                participation-count: (get participation-count current-rewards),
+                last-reward-height: stacks-block-height
+            })
+            (var-set reward-pool-balance (- (var-get reward-pool-balance) amount))
+            (ok amount))))
 
 (define-read-only (get-proposal (id uint))
     (map-get? Proposals id))
@@ -282,3 +444,41 @@
         (merge basic-stats {
             delegation-locked: (var-get delegation-locked)
         })))
+
+(define-read-only (get-voter-rewards (voter principal))
+    (map-get? VoterRewards voter))
+
+(define-read-only (get-reward-history (voter principal) (period uint))
+    (map-get? RewardHistory {voter: voter, period: period}))
+
+(define-read-only (get-participation-stats (voter principal))
+    (map-get? ParticipationStats voter))
+
+(define-read-only (get-reward-period-info (period-id uint))
+    (map-get? RewardPeriods period-id))
+
+(define-read-only (get-reward-pool-status)
+    {
+        pool-balance: (var-get reward-pool-balance),
+        base-reward: (var-get base-vote-reward),
+        bonus-rate: (var-get participation-bonus-rate),
+        period-active: (var-get reward-period-active)
+    })
+
+(define-read-only (calculate-voter-reward-estimate (voter principal))
+    (let ((base-reward (var-get base-vote-reward))
+          (bonus-amount (calculate-participation-bonus voter)))
+        {
+            base-reward: base-reward,
+            bonus-amount: bonus-amount,
+            total-estimate: (+ base-reward bonus-amount)
+        }))
+
+(define-read-only (get-top-participants (limit uint))
+    {
+        total-voters: (var-get total-registered),
+        total-rewards-distributed: (var-get reward-pool-balance),
+        reward-period-active: (var-get reward-period-active)
+    })
+
+
